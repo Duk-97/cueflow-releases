@@ -1,0 +1,95 @@
+name: Publish Staged CueFlow Release
+
+on:
+  push:
+    branches:
+      - 'release-stage/*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout staged release branch
+        uses: actions/checkout@v4
+
+      - name: Reassemble & Verify SHA-256 Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          for f in staged/*; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f")
+            case "$base" in
+              *.part.*) ;;
+              *) cp "$f" "dist-release/$base" ;;
+            esac
+          done
+          for first_part in staged/*.part.aa; do
+            [ -e "$first_part" ] || continue
+            orig_name=$(basename "${first_part%.part.aa}")
+            cat staged/"${orig_name}".part.* > "dist-release/${orig_name}"
+          done
+          ls -lh dist-release
+          node - << 'NODE'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const m = JSON.parse(fs.readFileSync('dist-release/latest-mac.json', 'utf8'));
+          for (const [nameKey, hashKey] of [
+            ['dmgFileName', 'dmgSha256'],
+            ['zipFileName', 'zipSha256'],
+            ['exeFileName', 'exeSha256'],
+          ]) {
+            const fn = m[nameKey];
+            const expected = m[hashKey];
+            if (!fn || !expected) continue;
+            const actual = crypto
+              .createHash('sha256')
+              .update(fs.readFileSync(path.join('dist-release', fn)))
+              .digest('hex');
+            if (actual !== expected) {
+              throw new Error(`SHA-256 mismatch for ${fn}: expected ${expected}, got ${actual}`);
+            }
+            console.log(`Verified SHA-256 for ${fn}: ${actual}`);
+          }
+          NODE
+
+      - name: Create or Update Public GitHub Release & Clean Staging Branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="v$(jq -r '.version' dist-release/latest-mac.json)"
+          mapfile -t ASSETS < <(find dist-release -type f | sort)
+          NOTES_FILE=$(mktemp)
+          cat > "$NOTES_FILE" << NOTES
+          큐플로우(CueFlow) ${TAG_NAME} 공식 설치 파일 및 인앱 자동 업데이트 릴리스입니다.
+
+          ### 1. macOS 15초 원클릭 자동 설치 (Apple Silicon M1~M4 & 구형 Intel 공용 · macOS 12~27 지원)
+          터미널(Terminal)을 열고 아래 **1줄**을 붙여넣은 뒤 엔터를 누르세요 (브라우저 보안 격리 및 macOS 26/27 \`_dyld_start\` 멈춤 원천 차단):
+          \`\`\`zsh
+          curl -fsSL https://raw.githubusercontent.com/Duk-97/cueflow-releases/main/install-mac.sh | zsh
+          \`\`\`
+
+          ### 2. Windows (64-bit) 설치
+          아래 첨부 파일에서 **\`CueFlow-*-Windows-Setup.exe\`**를 다운로드해 실행하세요.
+
+          ### 3. 인앱 원클릭 자동 업데이트
+          최초 1회 설치 이후 모든 버전 업데이트는 CueFlow 상단 **[설정 ⚙️ → 소프트웨어 업데이트]**에서 클릭 한 번으로 자동 진행됩니다.
+          NOTES
+          sed -i 's/^          //' "$NOTES_FILE"
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "${ASSETS[@]}" --repo "$REPO" --clobber
+          else
+            gh release create "$TAG_NAME" "${ASSETS[@]}" \
+              --repo "$REPO" \
+              --title "CueFlow $TAG_NAME (macOS Universal & Windows)" \
+              --notes-file "$NOTES_FILE"
+          fi
+          gh api --method DELETE "repos/${REPO}/git/refs/heads/${BRANCH_NAME}" || true
