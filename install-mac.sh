@@ -70,24 +70,39 @@ if [ -z "$VERSION" ] || [ -z "$ZIP_URL" ]; then
   exit 1
 fi
 
+case "$ZIP_SHA256" in
+  ""|*[!0123456789abcdefABCDEF]*)
+    SHA256_VALID=0
+    ;;
+  *)
+    if [ "${#ZIP_SHA256}" -eq 64 ]; then
+      SHA256_VALID=1
+    else
+      SHA256_VALID=0
+    fi
+    ;;
+esac
+if [ "$SHA256_VALID" != "1" ]; then
+  printf '❌ 오류: 릴리스 매니페스트에 유효한 SHA-256 무결성 해시(64자리 16진수)가 없습니다.\n   보안을 위해 무결성 검증 없이는 설치를 진행할 수 없습니다.\n' >&2
+  exit 1
+fi
+
 printf '   • CueFlow v%s 패키지 다운로드 중 (브라우저 격리 없음)...\n' "$VERSION"
 ZIP_PATH="$WORK_DIR/CueFlow-${VERSION}.zip"
 /usr/bin/curl -fL --progress-bar "$ZIP_URL" -o "$ZIP_PATH"
 
-if [ -n "$ZIP_SHA256" ]; then
-  if [ -x /usr/bin/shasum ]; then
-    ACTUAL_SHA256="$(/usr/bin/shasum -a 256 "$ZIP_PATH" | /usr/bin/awk '{print $1}')"
-  else
-    ACTUAL_SHA256="$(/usr/bin/openssl dgst -sha256 "$ZIP_PATH" | /usr/bin/awk '{print $NF}')"
-  fi
-  EXPECTED_LOWER="$(printf '%s' "$ZIP_SHA256" | /usr/bin/tr 'A-F' 'a-f')"
-  ACTUAL_LOWER="$(printf '%s' "$ACTUAL_SHA256" | /usr/bin/tr 'A-F' 'a-f')"
-  if [ "$ACTUAL_LOWER" != "$EXPECTED_LOWER" ]; then
-    printf '❌ 오류: SHA-256 무결성 검증 실패!\n   예상: %s\n   실제: %s\n' "$EXPECTED_LOWER" "$ACTUAL_LOWER" >&2
-    exit 1
-  fi
-  printf '   • SHA-256 무결성 검증 통과 ✓\n'
+if [ -x /usr/bin/shasum ]; then
+  ACTUAL_SHA256="$(/usr/bin/shasum -a 256 "$ZIP_PATH" | /usr/bin/awk '{print $1}')"
+else
+  ACTUAL_SHA256="$(/usr/bin/openssl dgst -sha256 "$ZIP_PATH" | /usr/bin/awk '{print $NF}')"
 fi
+EXPECTED_LOWER="$(printf '%s' "$ZIP_SHA256" | /usr/bin/tr 'A-F' 'a-f')"
+ACTUAL_LOWER="$(printf '%s' "$ACTUAL_SHA256" | /usr/bin/tr 'A-F' 'a-f')"
+if [ -z "$ACTUAL_LOWER" ] || [ "$ACTUAL_LOWER" != "$EXPECTED_LOWER" ]; then
+  printf '❌ 오류: SHA-256 무결성 검증 실패!\n   예상: %s\n   실제: %s\n' "$EXPECTED_LOWER" "$ACTUAL_LOWER" >&2
+  exit 1
+fi
+printf '   • SHA-256 무결성 검증 통과 ✓\n'
 
 printf '   • 앱 번들 압축 해제 및 보안 최적화 중...\n'
 UNZIP_DIR="$WORK_DIR/unzip"
@@ -164,7 +179,20 @@ try_local_fresh_cdhash_resign() {
   printf '%s\n' \
     '<?xml version="1.0" encoding="UTF-8"?>' \
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-    '<plist version="1.0"><dict><key>com.apple.security.cs.allow-jit</key><true/><key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>' \
+    '<plist version="1.0">' \
+    '  <dict>' \
+    '    <key>com.apple.security.cs.allow-jit</key>' \
+    '    <true/>' \
+    '    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>' \
+    '    <true/>' \
+    '    <key>com.apple.security.cs.disable-library-validation</key>' \
+    '    <true/>' \
+    '    <key>com.apple.security.device.audio-input</key>' \
+    '    <true/>' \
+    '    <key>com.apple.security.automation.apple-events</key>' \
+    '    <true/>' \
+    '  </dict>' \
+    '</plist>' \
     > "$ENT_PATH"
 
   FW_DIR="$THIN_APP/Contents/Frameworks"
@@ -196,8 +224,9 @@ fi
 
 /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1
 
-# 기존 실행 중이거나 _dyld_start 에 멈춰 있던 구 프로세스 및 잠금 파일 정리
+# 기존 실행 중이거나 _dyld_start 에 멈춰 있던 구 프로세스, 네이티브 헬퍼 및 잠금 파일 정리
 /usr/bin/killall -9 "CueFlow" "CueFlow Helper" "CueFlow Helper (GPU)" "CueFlow Helper (Plugin)" "CueFlow Helper (Renderer)" 2>/dev/null || true
+/usr/bin/killall -9 "cueflow-speech-helper" "cueflow-display-helper" "cueflow-keynote-agent" 2>/dev/null || true
 if [ -d "$HOME/Library/Application Support/CueFlow" ]; then
   /usr/bin/find "$HOME/Library/Application Support/CueFlow" -maxdepth 1 -name 'Singleton*' -delete 2>/dev/null || true
 fi
